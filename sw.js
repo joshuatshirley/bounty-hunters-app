@@ -1,6 +1,6 @@
 // Keeps the app shell (this page and its icons) on the phone so it opens instantly.
 // The board page is kept by index.html in its own cache ("bh-page"), which this worker leaves alone.
-const CACHE = "bh-shell-6";
+const CACHE = "bh-shell-7";
 const SHELL = ["./", "index.html", "manifest.webmanifest", "icon.svg", "icon-192.png", "icon-512.png", "maskable-512.png", "apple-touch-icon.png"];
 
 self.addEventListener("install", e => {
@@ -13,10 +13,15 @@ self.addEventListener("activate", e => {
     .then(() => self.clients.claim()));
 });
 
+// Network first so shell updates land; the cache covers a dead signal. A network that hangs (Wi-Fi up, no internet)
+// gets 4 seconds, then the kept copy answers, so the station TV opens after a power cut with no connection.
+const kept = req => caches.match(req, { ignoreSearch: true }).then(r => r || caches.match("index.html"));
 self.addEventListener("fetch", e => {
-  if (new URL(e.request.url).origin !== location.origin) return;
-  // Network first so shell updates land; the cache covers a dead signal.
-  e.respondWith(fetch(e.request)
-    .then(r => { const copy = r.clone(); caches.open(CACHE).then(c => c.put(e.request, copy)); return r; })
-    .catch(() => caches.match(e.request).then(r => r || caches.match("index.html"))));
+  if (e.request.method !== "GET" || new URL(e.request.url).origin !== location.origin) return;
+  const net = fetch(e.request).then(r => {
+    if (r.ok) { const copy = r.clone(); caches.open(CACHE).then(c => c.put(e.request, copy)); }
+    return r;
+  });
+  const late = new Promise(res => setTimeout(res, 4000)).then(() => kept(e.request).then(r => r || net));
+  e.respondWith(Promise.race([net.catch(() => kept(e.request)), late]));
 });

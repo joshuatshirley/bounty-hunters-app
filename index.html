@@ -49,8 +49,13 @@
     // board's own code, which runs in this same window afterwards.
     (function () {
     const API = "https://script.google.com/macros/s/AKfycbzSeDBt3Eu08WNEcpR9UfH1zD2efxkaeD56UIAF1Ltc_cvDLR8FovWwOLOWpmar5yrmlQ/exec";
-    const BOARD = "https://script.google.com/macros/s/AKfycbzQsBBPEwbVBY3hbf4uiwH3NeOqVot3btRqwBlpkBFba_tcuyUq-JAeLkfFDpY-DHv9/exec";
+    const MAIN = "https://script.google.com/macros/s/AKfycbzQsBBPEwbVBY3hbf4uiwH3NeOqVot3btRqwBlpkBFba_tcuyUq-JAeLkfFDpY-DHv9/exec";
     const KEY = "bh-key";
+    // ?board=1: the station TV (a Raspberry Pi in kiosk mode). It runs the desktop board instead of the phone board,
+    // keeps that page apart from the phone's, opens with no install step, and runs for days with no connection: the
+    // page is kept here and the board keeps its last data, then catches up when the station answers again.
+    const BOARD = new URLSearchParams(location.search).has("board");
+    const PAGE_FN = BOARD ? "appBoardPage" : "appPage";
     const $ = id => document.getElementById(id);
     const store = {
       get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
@@ -80,7 +85,7 @@
       let p;
       try { p = await api("pairStart"); } catch (e) { failed(e, pair); return; }
       $("code").textContent = p.code;
-      $("approveHere").href = BOARD + "?page=phones&code=" + p.code;
+      $("approveHere").href = MAIN + "?page=phones&code=" + p.code;
       ["code", "how", "approveHere"].forEach(id => $(id).hidden = false);
       say("Pair this phone");
       const until = Date.now() + p.minutes * 60000;
@@ -98,7 +103,7 @@
 
     // The last board page is kept on the phone, so the app opens at once and with no signal.
     // Each launch, the page that opened downloads the current one for next time (PAGE_REFRESH).
-    const PAGE_CACHE = "bh-page", PAGE_KEY = "board-page", BUILD_KEY = "bh-page-build";
+    const PAGE_CACHE = "bh-page", PAGE_KEY = BOARD ? "desk-page" : "board-page", BUILD_KEY = BOARD ? "bh-desk-build" : "bh-page-build";
     async function keptPage() {
       try { const r = await (await caches.open(PAGE_CACHE)).match(PAGE_KEY); return r ? await r.text() : null; }
       catch (e) { return null; }
@@ -115,7 +120,7 @@
       if (kept) { run(kept, key); return; }
       say("Loading the board…");
       let html, build;
-      try { [html, build] = await Promise.all([api("appPage", [], key), api("appBuild", [], key).catch(() => "")]); }
+      try { [html, build] = await Promise.all([api(PAGE_FN, [], key), api("appBuild", [], key).catch(() => "")]); }
       catch (e) { if (e.unpaired) pair(); else failed(e, boot); return; }
       await keepPage(html);
       if (build) store.set(BUILD_KEY, build);
@@ -124,28 +129,39 @@
 
     // Runs inside the board page, 3 s after it opens (as source text: this script is gone once the
     // page is written, and writing it cancels any download started here). Asks for the build number
-    // (a few bytes) and downloads the page for the next launch only when it changed.
-    function pageRefresh(API, KEY, PAGE_CACHE, PAGE_KEY, BUILD_KEY) {
+    // (a few bytes) and downloads the page for the next launch only when it changed. The TV (BOARD) never
+    // relaunches, so it also asks every 6 hours and reloads itself between 3 and 4 a.m. to run the newest
+    // page kept (a reload with no connection is fine: the shell and the page are both kept here).
+    function pageRefresh(API, KEY, PAGE_CACHE, PAGE_KEY, BUILD_KEY, PAGE_FN, BOARD) {
       const post = (fn) => fetch(API, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" },
         body: JSON.stringify({ fn: fn, args: [], key: KEY }) }).then(r => r.json());
-      window.addEventListener("load", () => setTimeout(() => {
+      const fetchNew = () => {
         post("appBuild").then(b => {
           if (!b.ok || !b.result) return;
           let have = null;
           try { have = localStorage.getItem(BUILD_KEY); } catch (e) { /* private mode */ }
           if (b.result === have) return;
-          return post("appPage").then(j => {
+          return post(PAGE_FN).then(j => {
             if (!j.ok || !j.result) return;
             return caches.open(PAGE_CACHE)
               .then(c => c.put(PAGE_KEY, new Response(j.result, { headers: { "Content-Type": "text/html" } })))
               .then(() => { try { localStorage.setItem(BUILD_KEY, b.result); } catch (e) { /* private mode */ } });
           });
-        }).catch(() => {});
-      }, 3000));
+        }).catch(() => {});   // no answer: try again next time
+      };
+      window.addEventListener("load", () => setTimeout(fetchNew, 3000));
+      if (BOARD) {
+        const started = Date.now();
+        setInterval(fetchNew, 6 * 3600e3);
+        setInterval(() => {
+          const busy = document.getElementById("modalBackdrop") && !document.getElementById("modalBackdrop").hidden;
+          if (new Date().getHours() === 3 && Date.now() - started > 2 * 3600e3 && !busy) location.reload();
+        }, 10 * 60e3);
+      }
     }
 
     function run(html, key) {
-      const refresh = "(" + pageRefresh + ")(" + [API, key, PAGE_CACHE, PAGE_KEY, BUILD_KEY].map(v => JSON.stringify(v)).join(", ") + ");";
+      const refresh = "(" + pageRefresh + ")(" + [API, key, PAGE_CACHE, PAGE_KEY, BUILD_KEY, PAGE_FN, BOARD].map(v => JSON.stringify(v)).join(", ") + ");";
       // The page talks to the phone API through shim.html's __BH transport.
       const head = "<script>window.__BH = { api: " + JSON.stringify(API) + ", key: " + JSON.stringify(key) +
         ", unpaired: function () { try { localStorage.removeItem('" + KEY + "'); caches.delete('" + PAGE_CACHE + "'); localStorage.removeItem('" + BUILD_KEY + "'); } catch (e) {} location.reload(); } };" +
@@ -160,7 +176,7 @@
     }
 
     const installed = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
-    if (installed) boot();
+    if (installed || BOARD) boot();
     else {
       say("To install: tap Chrome's menu ⋮ → Install app (or Add to Home screen), then open it from your home screen.");
       $("browserUse").hidden = false;
